@@ -2,40 +2,41 @@
 
 Queueing theory in Rust — M/M/1, M/M/c, Erlang, Jackson networks, priority queues. Model capacity before you build.
 
-**72 tests** · `nalgebra` + `serde` · MIT OR Apache-2.0
+`nalgebra` + `serde` · MIT
 
 ---
 
 ## The SRE Use Case
 
-Your API gets **1000 req/s** with an average **50ms** response time. How many servers do you need to keep **p99 wait < 200ms**?
+Your API gets **1000 req/s** with an average **50ms** response time. How many servers do you need to keep the **mean** queueing delay under **0.2ms**? (This crate gives mean waits, not percentiles.)
 
 ```rust
-use queueing_theory::staffing::ServerPool;
+use queueing_theory::ServerPool;
 
 // λ = 1000 req/s, μ = 20 req/s per server (1/0.05s)
-let servers = ServerPool::find_optimal_servers(0.0002, 1000.0, 20.0);
-// → you need ~55 servers
+let servers = ServerPool::find_optimal_servers(0.0002, 1000.0, 20.0)?;
 
 let pool = ServerPool::new(servers, 1000.0, 20.0);
 println!("Servers: {}", pool.num_servers);
 println!("Utilization: {:.1}%", pool.utilization() * 100.0);
 println!("Mean wait: {:.3}ms", pool.mean_task_wait_time() * 1000.0);
 println!("P(queue): {:.3}", pool.prob_task_waits());
+# Ok::<(), queueing_theory::QueueError>(())
 ```
 
 Or use the SLA planner:
 
 ```rust
-use queueing_theory::staffing::SlaConfig;
+use queueing_theory::SlaConfig;
 
 let sla = SlaConfig {
     max_wait_time: 0.0002,       // 0.2ms mean wait
     max_wait_probability: 0.01,  // <1% chance of queueing
     max_utilization: 0.7,        // keep utilization under 70%
 };
-let plan = sla.plan_capacity(1000.0, 20.0);
+let plan = sla.plan_capacity(1000.0, 20.0)?;
 println!("Recommended: {} servers", plan.recommended_servers);
+# Ok::<(), queueing_theory::QueueError>(())
 ```
 
 ---
@@ -54,9 +55,9 @@ No simulation, no Monte Carlo — exact formulas where they exist, numerically s
 | `mg1` | M/G/1 (Pollaczek–Khinchine) | L, L_q, W, W_q from variance of service time |
 | `erlang` | Erlang-B (loss), Erlang-C (delay) | Blocking probability, waiting probability |
 | `birth_death` | General birth-death | Steady-state probabilities via recurrence |
-| `networks` | Jackson networks | Throughput, queue lengths, visit ratios |
-| `priority` | M/M/1 & M/M/c with priorities | Per-class metrics (preemptive & non-preemptive) |
-| `staffing` | Server/staffing planning | Optimal staffing, cost models, SLA capacity planning |
+| `networks` | Jackson networks | Open: throughput and populations. Closed: visit ratios only |
+| `priority` | M/M/1 with priorities | Per-class metrics (preemptive & non-preemptive) |
+| `staffing` | Server/staffing planning | Smallest server count for a target, SLA capacity planning |
 
 ---
 
@@ -64,7 +65,7 @@ No simulation, no Monte Carlo — exact formulas where they exist, numerically s
 
 ```toml
 [dependencies]
-queueing-theory = "0.1"
+queueing-theory = "0.2"
 ```
 
 Or:
@@ -77,47 +78,48 @@ cargo add queueing-theory
 
 ## Quick Start
 
+Constructors return `Result`: an overloaded or impossible system is an error, not a panic.
+
 ### M/M/1 Queue
 
 ```rust
-use queueing_theory::mm1::MM1Result;
+use queueing_theory::MM1;
 
-let result = MM1Result::from_lambda_mu(5.0, 8.0);
 // λ = 5 arrivals/sec, μ = 8 services/sec
+let q = MM1::new(5.0, 8.0)?;
 
-println!("Utilisation ρ = {:.3}", result.rho);           // 0.625
-println!("Mean queue length L_q = {:.3}", result.lq);    // ~1.042
-println!("Mean waiting time W_q = {:.3} s", result.wq);  // ~0.208 s
-println!("P(empty) = {:.3}", result.pn(0));               // 0.375
+println!("Utilisation ρ = {:.3}", q.utilization());          // 0.625
+println!("Mean queue length L_q = {:.3}", q.mean_queue_length()); // 1.042
+println!("Mean waiting time W_q = {:.3} s", q.mean_wait_time());  // 0.208
+println!("P(empty) = {:.3}", q.prob_n(0));                   // 0.375
+# Ok::<(), queueing_theory::QueueError>(())
 ```
 
 ### Erlang-B: How many circuits?
 
 ```rust
-use queueing_theory::erlang::erlang_b;
+use queueing_theory::ErlangB;
 
-let traffic = 12.0;  // 12 Erlangs of offered load
-let servers = 20;    // try 20 circuits
-let blocking = erlang_b(traffic, servers);
-println!("Blocking probability with {} servers: {:.4}", servers, blocking);
+let blocking = ErlangB::new(20, 12.0)?.blocking_probability(); // 20 circuits, 12 Erlangs
+println!("Blocking probability: {blocking:.4}");
+# Ok::<(), queueing_theory::QueueError>(())
 ```
 
 ### Jackson Network
 
 ```rust
-use queueing_theory::networks::{JacksonNetwork, Node};
+use nalgebra::DMatrix;
+use queueing_theory::{JacksonNetwork, NetworkNode};
 
-let mut net = JacksonNetwork::new();
-net.add_node(Node::new(0, 1.0, 2.0));  // node 0: λ_ext=1, μ=2
-net.add_node(Node::new(1, 0.0, 3.0));  // node 1: no ext. arrivals, μ=3
-net.set_routing(0, 1, 0.6);            // 60% from node 0 → node 1
-net.set_routing(1, 0, 0.3);            // 30% from node 1 → node 0
+let nodes = vec![NetworkNode::single(0, 2.0), NetworkNode::single(1, 3.0)];
+// 60% from node 0 go to node 1, 30% from node 1 go back to node 0
+let routing = DMatrix::from_row_slice(2, 2, &[0.0, 0.6, 0.3, 0.0]);
+let net = JacksonNetwork::new(nodes, routing, vec![1.0, 0.0])?;
 
-let solution = net.solve();
-for (i, node_result) in solution.iter().enumerate() {
-    println!("Node {}: λ_eff={:.3}, L={:.3}, W={:.3}",
-        i, node_result.lambda_eff, node_result.l, node_result.w);
-}
+println!("λ_eff = {:?}", net.effective_arrival_rates()?);
+println!("L per node = {:?}", net.mean_node_populations()?);
+println!("W = {:.3}", net.mean_network_time()?);
+# Ok::<(), queueing_theory::QueueError>(())
 ```
 
 ---
@@ -145,4 +147,8 @@ Each node in an open Jackson network behaves as an independent M/M/c queue with 
 
 ## License
 
-MIT OR Apache-2.0
+MIT
+
+## Version history
+
+See crates.io for releases and CHANGELOG.md for what changed.

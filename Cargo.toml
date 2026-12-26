@@ -1,10 +1,11 @@
 [package]
 name = "queueing-theory"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "Queueing theory in Rust — M/M/1, M/M/c, Erlang, Jackson networks, priority queues. Model capacity before you build."
 repository = "https://github.com/SuperInstance/queueing-theory"
+exclude = ["AGENT.md", "memory/", "CLAUDE.md", "target/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
