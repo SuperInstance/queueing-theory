@@ -1,7 +1,8 @@
 //! Queue networks: Jackson networks (open and closed).
 
-use serde::{Deserialize, Serialize};
+use crate::error::{positive, rate, require, QueueError, MAX_SERVERS};
 use nalgebra::DMatrix;
+use serde::{Deserialize, Serialize};
 
 /// A single node (queue) in a Jackson network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +32,29 @@ impl NetworkNode {
     }
 }
 
+fn check_parts(nodes: &[NetworkNode], routing: &DMatrix<f64>) -> Result<(), QueueError> {
+    let n = nodes.len();
+    require(n > 0, "no nodes")?;
+    require(
+        routing.nrows() == n && routing.ncols() == n,
+        "routing matrix has the wrong size",
+    )?;
+    require(
+        nodes
+            .iter()
+            .all(|x| positive(x.mu) && x.servers > 0 && x.servers <= MAX_SERVERS),
+        "every node needs μ > 0 and a server",
+    )?;
+    require(
+        routing.iter().all(|&p| rate(p)),
+        "routing probabilities must be >= 0",
+    )?;
+    require(
+        routing.row_iter().all(|r| r.sum() <= 1.0 + 1e-9),
+        "a routing row sums to more than 1",
+    )
+}
+
 /// Open Jackson network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JacksonNetwork {
@@ -44,12 +68,51 @@ pub struct JacksonNetwork {
 }
 
 impl JacksonNetwork {
-    /// Create a new Jackson network.
-    pub fn new(nodes: Vec<NetworkNode>, routing: DMatrix<f64>, external_arrivals: Vec<f64>) -> Self {
-        assert_eq!(nodes.len(), external_arrivals.len());
-        assert_eq!(routing.nrows(), nodes.len());
-        assert_eq!(routing.ncols(), nodes.len());
-        Self { nodes, routing, external_arrivals }
+    /// Create a new Jackson network. Every job must be able to leave it.
+    pub fn new(
+        nodes: Vec<NetworkNode>,
+        routing: DMatrix<f64>,
+        external_arrivals: Vec<f64>,
+    ) -> Result<Self, QueueError> {
+        let net = Self {
+            nodes,
+            routing,
+            external_arrivals,
+        };
+        net.check()?;
+        Ok(net)
+    }
+
+    fn check(&self) -> Result<(), QueueError> {
+        check_parts(&self.nodes, &self.routing)?;
+        let n = self.nodes.len();
+        let gamma = &self.external_arrivals;
+        require(
+            gamma.len() == n && gamma.iter().all(|&g| rate(g)),
+            "need one external arrival rate >= 0 per node",
+        )?;
+        // Walk back from the nodes with a way out.
+        let mut leaves: Vec<bool> = self
+            .routing
+            .row_iter()
+            .map(|r| r.sum() < 1.0 - 1e-9)
+            .collect();
+        let mut stack: Vec<usize> = (0..n).filter(|&i| leaves[i]).collect();
+        while let Some(j) = stack.pop() {
+            for (i, out) in leaves.iter_mut().enumerate() {
+                if !*out && self.routing[(i, j)] > 0.0 {
+                    *out = true;
+                    stack.push(i);
+                }
+            }
+        }
+        if leaves.iter().all(|&x| x) {
+            Ok(())
+        } else {
+            Err(QueueError::NoSolution(
+                "some jobs can never leave the network",
+            ))
+        }
     }
 
     /// Number of nodes.
@@ -58,63 +121,60 @@ impl JacksonNetwork {
     }
 
     /// Solve for effective arrival rates at each node using traffic equations:
-    /// λ_i = γ_i + Σ_j λ_j · P[j][i]
-    /// i.e., λ = γ + λ · P^T → λ(I - P^T) = γ
-    pub fn effective_arrival_rates(&self) -> Vec<f64> {
+    /// λ_i = γ_i + Σ_j λ_j · P[j][i], i.e. (I - P^T)λ = γ.
+    pub fn effective_arrival_rates(&self) -> Result<Vec<f64>, QueueError> {
+        self.check()?;
         let n = self.num_nodes();
-        // λ = γ + P^T · λ → (I - P^T)λ = γ
-        let pt = self.routing.transpose();
-        let identity = DMatrix::identity(n, n);
-        let a = &identity - &pt;
+        let a = DMatrix::<f64>::identity(n, n) - self.routing.transpose();
         let gamma = DMatrix::from_column_slice(n, 1, &self.external_arrivals);
-
-        // Solve a * lambda = gamma
-        let lambda = a.lu().solve(&gamma).expect("routing matrix is singular");
-        (0..n).map(|i| lambda[(i, 0)]).collect()
+        let lambda = a
+            .lu()
+            .solve(&gamma)
+            .ok_or(QueueError::NoSolution("routing matrix is singular"))?;
+        require(
+            lambda.iter().all(|x| x.is_finite()),
+            "arrival rates overflow",
+        )?;
+        Ok(lambda.iter().map(|x| x.max(0.0)).collect())
     }
 
-    /// Check if all nodes are stable (λ_i < c_i · μ_i for all i).
+    /// Are all nodes stable (λ_i < c_i · μ_i)? False for an invalid network.
     pub fn is_stable(&self) -> bool {
-        let lambdas = self.effective_arrival_rates();
-        for (i, node) in self.nodes.iter().enumerate() {
-            if lambdas[i] >= node.total_mu() {
-                return false;
-            }
-        }
-        true
+        self.effective_arrival_rates()
+            .is_ok_and(|l| l.iter().zip(&self.nodes).all(|(l, n)| *l < n.total_mu()))
     }
 
-    /// Utilization at each node.
-    pub fn utilizations(&self) -> Vec<f64> {
-        let lambdas = self.effective_arrival_rates();
-        self.nodes.iter().enumerate()
-            .map(|(i, node)| lambdas[i] / node.total_mu())
+    /// Offered utilization at each node; 1 or more means overload.
+    pub fn utilizations(&self) -> Result<Vec<f64>, QueueError> {
+        let lambdas = self.effective_arrival_rates()?;
+        Ok(lambdas
+            .iter()
+            .zip(&self.nodes)
+            .map(|(l, n)| l / n.total_mu())
+            .collect())
+    }
+
+    /// Mean number of customers at each node (each behaves as an M/M/c queue).
+    /// An overloaded node anywhere is [`QueueError::Unstable`].
+    pub fn mean_node_populations(&self) -> Result<Vec<f64>, QueueError> {
+        let lambdas = self.effective_arrival_rates()?;
+        self.nodes
+            .iter()
+            .zip(lambdas)
+            .map(|(node, l)| {
+                crate::mmc::MMc::new(l, node.mu, node.servers).map(|q| q.mean_system_size())
+            })
             .collect()
     }
 
-    /// Mean number of customers at each node (treating each as M/M/c).
-    pub fn mean_node_populations(&self) -> Vec<f64> {
-        let lambdas = self.effective_arrival_rates();
-        self.nodes.iter().enumerate().map(|(i, node)| {
-            let rho = lambdas[i] / node.total_mu();
-            if node.servers == 1 {
-                // M/M/1: L = ρ/(1-ρ)
-                rho / (1.0 - rho)
-            } else {
-                // Approximate M/M/c using Erlang C
-                let mmc = crate::mmc::MMc::new(lambdas[i], node.mu, node.servers);
-                mmc.mean_system_size()
-            }
-        }).collect()
-    }
-
     /// Total mean population across all nodes.
-    pub fn total_population(&self) -> f64 {
-        self.mean_node_populations().iter().sum()
+    pub fn total_population(&self) -> Result<f64, QueueError> {
+        Ok(self.mean_node_populations()?.iter().sum())
     }
 
-    /// Throughput at each node (= effective arrival rate).
-    pub fn throughputs(&self) -> Vec<f64> {
+    /// Throughput at each node (= effective arrival rate) of a stable network.
+    pub fn throughputs(&self) -> Result<Vec<f64>, QueueError> {
+        self.mean_node_populations()?;
         self.effective_arrival_rates()
     }
 
@@ -124,10 +184,11 @@ impl JacksonNetwork {
     }
 
     /// Mean system time across the entire network (Little's law): W = L / γ_total.
-    pub fn mean_network_time(&self) -> f64 {
-        let total_l = self.total_population();
-        let total_gamma: f64 = self.external_arrivals.iter().sum();
-        total_l / total_gamma
+    pub fn mean_network_time(&self) -> Result<f64, QueueError> {
+        let total = self.total_population()?;
+        let gamma = self.total_throughput();
+        require(gamma > 0.0, "no external arrivals")?;
+        Ok(total / gamma)
     }
 }
 
@@ -143,43 +204,66 @@ pub struct ClosedJacksonNetwork {
 }
 
 impl ClosedJacksonNetwork {
-    /// Create a new closed Jackson network.
-    pub fn new(nodes: Vec<NetworkNode>, routing: DMatrix<f64>, population: usize) -> Self {
-        Self { nodes, routing, population }
+    /// Create a new closed Jackson network. Routing rows must sum to 1.
+    pub fn new(
+        nodes: Vec<NetworkNode>,
+        routing: DMatrix<f64>,
+        population: usize,
+    ) -> Result<Self, QueueError> {
+        let net = Self {
+            nodes,
+            routing,
+            population,
+        };
+        net.check()?;
+        Ok(net)
     }
 
-    /// Compute the relative throughput vector (eigenvector of routing matrix).
-    /// For a closed network, solve π = π·P (left eigenvector for eigenvalue 1).
-    pub fn relative_throughputs(&self) -> Vec<f64> {
+    fn check(&self) -> Result<(), QueueError> {
+        check_parts(&self.nodes, &self.routing)?;
+        require(
+            self.routing
+                .row_iter()
+                .all(|r| (r.sum() - 1.0).abs() <= 1e-9),
+            "every routing row of a closed network must sum to 1",
+        )
+    }
+
+    /// Relative throughputs (visit ratios), normalised to sum 1: the solution
+    /// of v = v·P. An error if it is not unique (two or more closed groups).
+    pub fn relative_throughputs(&self) -> Result<Vec<f64>, QueueError> {
+        self.check()?;
         let n = self.num_nodes();
         let p = &self.routing;
-        let pt = p.transpose();
-
-        // Solve (P^T - I)v = 0 with v_1 = 1
-        // Use power iteration for the stationary distribution
-        let mut v = vec![1.0 / n as f64; n];
-        for _ in 0..1000 {
-            let mut new_v = vec![0.0; n];
-            for i in 0..n {
-                for j in 0..n {
-                    new_v[i] += v[j] * pt[(j, i)];
+        // Exactly one group of nodes may be closed: some node is reachable from all.
+        let mut common = vec![true; n];
+        for i in 0..n {
+            let mut seen = vec![false; n];
+            seen[i] = true;
+            let mut stack = vec![i];
+            while let Some(u) = stack.pop() {
+                for v in 0..n {
+                    if !seen[v] && p[(u, v)] > 0.0 {
+                        seen[v] = true;
+                        stack.push(v);
+                    }
                 }
             }
-            let norm: f64 = new_v.iter().sum();
-            if norm > 0.0 {
-                for x in &mut new_v {
-                    *x /= norm;
-                }
-            }
-            // Check convergence
-            let max_diff = new_v.iter().zip(&v).map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
-            v = new_v;
-            if max_diff < 1e-14 {
-                break;
-            }
+            common.iter_mut().zip(seen).for_each(|(c, s)| *c &= s);
         }
-        v
+        if !common.contains(&true) {
+            return Err(QueueError::NoSolution("throughputs are not unique"));
+        }
+        // (P^T - I)v = 0, with the last equation replaced by sum v = 1.
+        let mut a = p.transpose() - DMatrix::<f64>::identity(n, n);
+        a.row_mut(n - 1).fill(1.0);
+        let mut rhs = DMatrix::<f64>::zeros(n, 1);
+        rhs[(n - 1, 0)] = 1.0;
+        let v = a
+            .lu()
+            .solve(&rhs)
+            .ok_or(QueueError::NoSolution("routing matrix is singular"))?;
+        Ok(v.iter().map(|x| x.max(0.0)).collect())
     }
 
     pub fn num_nodes(&self) -> usize {
@@ -193,20 +277,14 @@ mod tests {
 
     #[test]
     fn test_two_node_open_network() {
-        let nodes = vec![
-            NetworkNode::single(0, 5.0),
-            NetworkNode::single(1, 3.0),
-        ];
+        let nodes = vec![NetworkNode::single(0, 5.0), NetworkNode::single(1, 3.0)];
         // Node 0 → node 1 with prob 0.5, exits with prob 0.5
         // Node 1 → exits with prob 1.0
-        let routing = DMatrix::from_row_slice(2, 2, &[
-            0.0, 0.5,
-            0.0, 0.0,
-        ]);
+        let routing = DMatrix::from_row_slice(2, 2, &[0.0, 0.5, 0.0, 0.0]);
         let external = vec![2.0, 0.0];
 
-        let net = JacksonNetwork::new(nodes, routing, external);
-        let lambdas = net.effective_arrival_rates();
+        let net = JacksonNetwork::new(nodes, routing, external).unwrap();
+        let lambdas = net.effective_arrival_rates().unwrap();
 
         // λ_0 = 2.0 (external only)
         // λ_1 = 0.5 * 2.0 = 1.0
@@ -217,20 +295,14 @@ mod tests {
 
     #[test]
     fn test_open_network_littles_law() {
-        let nodes = vec![
-            NetworkNode::single(0, 5.0),
-            NetworkNode::single(1, 4.0),
-        ];
-        let routing = DMatrix::from_row_slice(2, 2, &[
-            0.0, 0.3,
-            0.0, 0.0,
-        ]);
+        let nodes = vec![NetworkNode::single(0, 5.0), NetworkNode::single(1, 4.0)];
+        let routing = DMatrix::from_row_slice(2, 2, &[0.0, 0.3, 0.0, 0.0]);
         let external = vec![2.0, 0.5];
 
-        let net = JacksonNetwork::new(nodes, routing, external);
-        let total_l = net.total_population();
+        let net = JacksonNetwork::new(nodes, routing, external).unwrap();
+        let total_l = net.total_population().unwrap();
         let total_gamma = net.total_throughput();
-        let w = net.mean_network_time();
+        let w = net.mean_network_time().unwrap();
 
         assert!((total_l - total_gamma * w).abs() < 1e-8);
     }
@@ -242,15 +314,11 @@ mod tests {
             NetworkNode::single(1, 5.0),
             NetworkNode::single(2, 8.0),
         ];
-        let routing = DMatrix::from_row_slice(3, 3, &[
-            0.0, 0.6, 0.0,
-            0.0, 0.0, 0.8,
-            0.0, 0.0, 0.0,
-        ]);
+        let routing = DMatrix::from_row_slice(3, 3, &[0.0, 0.6, 0.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0]);
         let external = vec![3.0, 0.0, 0.0];
 
-        let net = JacksonNetwork::new(nodes, routing, external);
-        let lambdas = net.effective_arrival_rates();
+        let net = JacksonNetwork::new(nodes, routing, external).unwrap();
+        let lambdas = net.effective_arrival_rates().unwrap();
 
         assert!((lambdas[0] - 3.0).abs() < 1e-10);
         assert!((lambdas[1] - 1.8).abs() < 1e-10);
@@ -265,22 +333,16 @@ mod tests {
         let routing = DMatrix::from_row_slice(1, 1, &[0.0]);
         let external = vec![2.0];
 
-        let net = JacksonNetwork::new(nodes, routing, external);
+        let net = JacksonNetwork::new(nodes, routing, external).unwrap();
         assert!(!net.is_stable());
     }
 
     #[test]
     fn test_closed_network_throughputs() {
-        let nodes = vec![
-            NetworkNode::single(0, 5.0),
-            NetworkNode::single(1, 3.0),
-        ];
-        let routing = DMatrix::from_row_slice(2, 2, &[
-            0.0, 1.0,
-            1.0, 0.0,
-        ]);
-        let net = ClosedJacksonNetwork::new(nodes, routing, 5);
-        let v = net.relative_throughputs();
+        let nodes = vec![NetworkNode::single(0, 5.0), NetworkNode::single(1, 3.0)];
+        let routing = DMatrix::from_row_slice(2, 2, &[0.0, 1.0, 1.0, 0.0]);
+        let net = ClosedJacksonNetwork::new(nodes, routing, 5).unwrap();
+        let v = net.relative_throughputs().unwrap();
         // Symmetric: should be [0.5, 0.5]
         assert!((v[0] - 0.5).abs() < 1e-10);
         assert!((v[1] - 0.5).abs() < 1e-10);
@@ -292,29 +354,23 @@ mod tests {
         let routing = DMatrix::from_row_slice(1, 1, &[0.0]);
         let external = vec![5.0];
 
-        let net = JacksonNetwork::new(nodes, routing, external);
-        let utils = net.utilizations();
+        let net = JacksonNetwork::new(nodes, routing, external).unwrap();
+        let utils = net.utilizations().unwrap();
         assert!((utils[0] - 0.5).abs() < 1e-10);
     }
 
     #[test]
     fn test_multi_node_with_feedback() {
-        let nodes = vec![
-            NetworkNode::single(0, 8.0),
-            NetworkNode::single(1, 6.0),
-        ];
+        let nodes = vec![NetworkNode::single(0, 8.0), NetworkNode::single(1, 6.0)];
         // Node 0 → 1 (0.7), feedback to 0 (0.1), exit (0.2)
         // Node 1 → 0 (0.5), exit (0.5)
-        let routing = DMatrix::from_row_slice(2, 2, &[
-            0.1, 0.7,
-            0.5, 0.0,
-        ]);
+        let routing = DMatrix::from_row_slice(2, 2, &[0.1, 0.7, 0.5, 0.0]);
         let external = vec![1.0, 0.5];
 
-        let net = JacksonNetwork::new(nodes, routing, external);
+        let net = JacksonNetwork::new(nodes, routing, external).unwrap();
         assert!(net.is_stable());
 
-        let lambdas = net.effective_arrival_rates();
+        let lambdas = net.effective_arrival_rates().unwrap();
         assert!(lambdas[0] > 1.0); // feedback increases it
         assert!(lambdas[1] > 0.5);
     }
